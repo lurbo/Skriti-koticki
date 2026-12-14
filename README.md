@@ -1,7 +1,7 @@
 # Projektni dokument: Izletniške točke
 
 - **Projekt:** Izletniške točke
-- **GitHub repozitorij:** `Skriti-koticki` *(potrjujem, da je to uradni repozitorij za ta projekt)*
+- **GitHub repozitorij:** `Skriti-koticki`
 - **Ciljna platforma:** Samo **Android** (Expo Go za razvoj, končni APK/AAB build za oddajo O4)
 
 ---
