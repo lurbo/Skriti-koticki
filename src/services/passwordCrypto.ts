@@ -5,56 +5,61 @@ export interface PasswordCredential {
   passwordSalt: string;
 }
 
-function bytesToHex(bytes: Uint8Array): string {
-  let hex = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    hex += bytes[i].toString(16).padStart(2, '0');
+function generateSaltHex(byteLength = 16): string {
+  const bytes = Crypto.getRandomBytes(byteLength);
+  if (!bytes || typeof (bytes as Uint8Array).length !== 'number') {
+    return `${Date.now().toString(16)}_${Math.random().toString(16).slice(2)}`;
   }
-  return hex;
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) {
-    return false;
-  }
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  }
-  return diff === 0;
+async function hashSaltedPassword(password: string, salt: string): Promise<string> {
+  const safePassword = typeof password === 'string' ? password : '';
+  const safeSalt = typeof salt === 'string' ? salt : '';
+  return Crypto.digestStringAsync(
+    Crypto.CryptoDigestAlgorithm.SHA256,
+    `${safeSalt}:${safePassword}`,
+  );
 }
 
 export async function createPasswordCredential(
   password: string,
-  saltByteLength = 16,
 ): Promise<PasswordCredential> {
-  if (password.length === 0) {
-    throw new Error('Geslo ne sme biti prazno.');
-  }
+  const safePassword = typeof password === 'string' ? password : '';
+  const passwordSalt = generateSaltHex(16);
+  const passwordHash = await hashSaltedPassword(safePassword, passwordSalt);
+  return { passwordHash, passwordSalt };
+}
 
-  const randomBytes = await Crypto.getRandomBytesAsync(saltByteLength);
-  const passwordSalt = bytesToHex(randomBytes);
-  const passwordHash = await Crypto.digestStringAsync(
+export async function createDeterministicCredential(
+  namespace: string,
+  password: string,
+): Promise<PasswordCredential> {
+  const safeNamespace = typeof namespace === 'string' ? namespace.trim() : 'sysadm';
+  const safePassword = typeof password === 'string' ? password : '';
+  const passwordSalt = await Crypto.digestStringAsync(
     Crypto.CryptoDigestAlgorithm.SHA256,
-    `${passwordSalt}:${password}`,
+    `skriti_koticki_salt_v1:${safeNamespace}`,
   );
-
+  const passwordHash = await hashSaltedPassword(safePassword, passwordSalt);
   return { passwordHash, passwordSalt };
 }
 
 export async function verifyPassword(
   password: string,
-  passwordSalt: string,
-  expectedHash: string,
+  salt: string | null | undefined,
+  expectedHash: string | null | undefined,
 ): Promise<boolean> {
-  if (password.length === 0 || passwordSalt.length === 0 || expectedHash.length === 0) {
+  if (
+    typeof password !== 'string' ||
+    typeof salt !== 'string' ||
+    typeof expectedHash !== 'string' ||
+    salt.length === 0 ||
+    expectedHash.length === 0
+  ) {
     return false;
   }
 
-  const candidateHash = await Crypto.digestStringAsync(
-    Crypto.CryptoDigestAlgorithm.SHA256,
-    `${passwordSalt}:${password}`,
-  );
-
-  return constantTimeEqual(candidateHash, expectedHash);
+  const computedHash = await hashSaltedPassword(password, salt);
+  return computedHash === expectedHash;
 }
