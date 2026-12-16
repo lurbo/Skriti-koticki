@@ -161,6 +161,23 @@ function SkritiKotickiApp() {
     Record<number, TrailCommentsState>
   >({});
 
+  function resetSensitiveSessionState() {
+    setCurrentUser(null);
+    setFavoriteIds([]);
+    setOnlyFavorites(false);
+    setDraftAvatarUri(null);
+    setDraftAboutMe('');
+    setPassword('');
+    setShowDeletePrompt(false);
+    setDeleteConfirmInput('');
+    setDeleteMessage('');
+    setCurrentPasswordInput('');
+    setNewPasswordInput('');
+    setPasswordChangeMessage('');
+    setShowAddTrailForm(false);
+    setCommentsByTrailId({});
+  }
+
   useEffect(() => {
     let isMounted = true;
 
@@ -179,8 +196,8 @@ function SkritiKotickiApp() {
         if (!isMounted) {
           return;
         }
-        const detail = error instanceof Error ? error.message : 'Neznana napaka';
-        setStatusMessage(`Napaka baze: ${detail}`);
+        console.error('Database init error:', error);
+        setStatusMessage('Napaka pri zagonu ali branju lokalne baze.');
       }
     }
 
@@ -195,27 +212,24 @@ function SkritiKotickiApp() {
     let isMounted = true;
 
     async function loadUserData() {
-      const updatedTrails = await getAllTrailsWithVotes(currentUser?.id ?? null);
-      if (isMounted) {
-        setTrails(updatedTrails);
-        setStatusMessage(
-          `Baza pripravljena. Število točk: ${updatedTrails.length}`,
-        );
+      try {
+        const updatedTrails = await getAllTrailsWithVotes(currentUser?.id ?? null);
+        if (isMounted) {
+          setTrails(updatedTrails);
+          setStatusMessage(
+            `Baza pripravljena. Število točk: ${updatedTrails.length}`,
+          );
+        }
+      } catch (error: unknown) {
+        console.error('Trails reload error:', error);
+        if (isMounted) {
+          setStatusMessage('Napaka pri osveževanju točk iz baze.');
+        }
       }
 
       if (!currentUser) {
         if (isMounted) {
-          setFavoriteIds([]);
-          setOnlyFavorites(false);
-          setDraftAvatarUri(null);
-          setDraftAboutMe('');
-          setShowDeletePrompt(false);
-          setDeleteConfirmInput('');
-          setDeleteMessage('');
-          setCurrentPasswordInput('');
-          setNewPasswordInput('');
-          setPasswordChangeMessage('');
-          setShowAddTrailForm(false);
+          resetSensitiveSessionState();
         }
         return;
       }
@@ -230,7 +244,8 @@ function SkritiKotickiApp() {
         if (isMounted) {
           setFavoriteIds(ids);
         }
-      } catch {
+      } catch (error: unknown) {
+        console.error('Favorites load error:', error);
         if (isMounted) {
           setAuthMessage('Napaka pri nalaganju priljubljenih točk.');
         }
@@ -348,8 +363,8 @@ function SkritiKotickiApp() {
         `Točka "${createdTrail.title}" je shranjena v bazo (dodal: ${createdTrail.addedByUsername}).`,
       );
     } catch (error: unknown) {
-      const detail = error instanceof Error ? error.message : 'Neznana napaka';
-      setAddTrailMessage(`Shranjevanje točke ni uspelo: ${detail}`);
+      console.error('Create trail error:', error);
+      setAddTrailMessage('Shranjevanje točke v bazo ni uspelo.');
     } finally {
       setIsAddingTrail(false);
     }
@@ -588,6 +603,8 @@ function SkritiKotickiApp() {
           : await loginUser(username, password);
 
       if (!result || !result.ok || !result.user) {
+        setCurrentUser(null);
+        setPassword('');
         setAuthMessage(result?.error ?? 'Postopek ni uspel.');
         return;
       }
@@ -604,31 +621,17 @@ function SkritiKotickiApp() {
           : `Prijavljeni kot ${result.user.username}.`,
       );
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error);
-      const stack =
-        error instanceof Error && error.stack
-          ? `\n${error.stack.split('\n').slice(0, 4).join('\n')}`
-          : '';
       console.error('Auth error:', error);
-      setAuthMessage(`Napaka: ${message}${stack}`);
+      setCurrentUser(null);
+      setPassword('');
+      setAuthMessage('Prišlo je do napake pri obdelavi zahteve za račun.');
     } finally {
       setIsSubmitting(false);
     }
   }
 
   function handleLogout() {
-    setCurrentUser(null);
-    setFavoriteIds([]);
-    setOnlyFavorites(false);
-    setDraftAvatarUri(null);
-    setDraftAboutMe('');
-    setPassword('');
-    setShowDeletePrompt(false);
-    setDeleteConfirmInput('');
-    setDeleteMessage('');
-    setCurrentPasswordInput('');
-    setNewPasswordInput('');
-    setPasswordChangeMessage('');
+    resetSensitiveSessionState();
     setProfileMessage('');
     setAuthMessage('Odjavljeni ste.');
   }
@@ -654,6 +657,9 @@ function SkritiKotickiApp() {
       setCurrentPasswordInput('');
       setNewPasswordInput('');
       setPasswordChangeMessage('Geslo je bilo uspešno spremenjeno.');
+    } catch (error: unknown) {
+      console.error('Password change error:', error);
+      setPasswordChangeMessage('Menjava gesla ni uspela.');
     } finally {
       setIsChangingPassword(false);
     }
@@ -674,20 +680,13 @@ function SkritiKotickiApp() {
         return;
       }
 
-      setCurrentUser(null);
-      setFavoriteIds([]);
-      setOnlyFavorites(false);
-      setDraftAvatarUri(null);
-      setDraftAboutMe('');
+      resetSensitiveSessionState();
       setUsername('');
-      setPassword('');
-      setShowDeletePrompt(false);
-      setDeleteConfirmInput('');
       setProfileMessage('');
       setAuthMessage('Račun je bil trajno izbrisan.');
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error);
-      setDeleteMessage(`Napaka pri brisanju: ${message}`);
+      console.error('Delete account error:', error);
+      setDeleteMessage('Brisanje računa ni uspelo.');
     } finally {
       setIsDeletingAccount(false);
     }
@@ -719,7 +718,7 @@ function SkritiKotickiApp() {
 
     const pickedUri = result.assets[0].uri;
     setDraftAvatarUri(pickedUri);
-    setProfileMessage('Slika izbrana. Kliknite "Shrani profil" za zapis v bazo.');
+    setProfileMessage('Slika izbrana. Kliknite "Shrani profil" za zapis v šifrirano bazo.');
   }
 
   async function handleSaveProfile() {
@@ -745,10 +744,10 @@ function SkritiKotickiApp() {
       setCurrentUser(result.user);
       setDraftAvatarUri(result.user.avatarUri ?? null);
       setDraftAboutMe(result.user.aboutMe ?? '');
-      setProfileMessage('Profil (slika in About me) je shranjen v SQLite bazo.');
+      setProfileMessage('Profil (slika in About me) je shranjen v šifriran zapis.');
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error);
-      setProfileMessage(`Napaka pri shranjevanju: ${message}`);
+      console.error('Save profile error:', error);
+      setProfileMessage('Shranjevanje profila ni uspelo.');
     } finally {
       setIsSavingProfile(false);
     }

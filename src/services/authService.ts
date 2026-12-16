@@ -66,11 +66,14 @@ export async function registerUser(
 
     return { ok: true, user: toSessionUser(created) };
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Neznana napaka';
-    if (typeof message === 'string' && message.toUpperCase().includes('UNIQUE')) {
+    const message = error instanceof Error ? error.message : '';
+    if (message.toUpperCase().includes('UNIQUE')) {
       return { ok: false, error: 'Uporabniško ime že obstaja.' };
     }
-    return { ok: false, error: `Registracija ni uspela: ${message}` };
+    return {
+      ok: false,
+      error: 'Registracija ali šifriranje novega računa ni uspelo.',
+    };
   }
 }
 
@@ -85,21 +88,30 @@ export async function loginUser(
     return { ok: false, error: 'Vnesite uporabniško ime in geslo.' };
   }
 
+  let user: User | null;
   try {
-    const user = await findUserByUsername(safeUsername);
-    if (!user) {
-      return { ok: false, error: 'Uporabnik s tem imenom ne obstaja.' };
-    }
+    user = await findUserByUsername(safeUsername);
+  } catch {
+    return {
+      ok: false,
+      error: 'Šifrirani zapis uporabnika je poškodovan ali nepreverljiv.',
+    };
+  }
 
-    if (
-      typeof user.passwordSalt !== 'string' ||
-      typeof user.passwordHash !== 'string' ||
-      user.passwordSalt.length === 0 ||
-      user.passwordHash.length === 0
-    ) {
-      return { ok: false, error: 'Račun nima veljavnih podatkov za prijavo.' };
-    }
+  if (!user) {
+    return { ok: false, error: 'Neveljavno uporabniško ime ali geslo.' };
+  }
 
+  if (
+    typeof user.passwordSalt !== 'string' ||
+    typeof user.passwordHash !== 'string' ||
+    user.passwordSalt.length === 0 ||
+    user.passwordHash.length === 0
+  ) {
+    return { ok: false, error: 'Račun nima veljavnih podatkov za prijavo.' };
+  }
+
+  try {
     const isValid = await verifyPassword(
       safePassword,
       user.passwordSalt,
@@ -110,9 +122,11 @@ export async function loginUser(
     }
 
     return { ok: true, user: toSessionUser(user) };
-  } catch (error: unknown) {
-    const detail = error instanceof Error ? error.message : 'Neznana napaka';
-    return { ok: false, error: `Prijava ni uspela: ${detail}` };
+  } catch {
+    return {
+      ok: false,
+      error: 'Preverjanje poverilnic ni uspelo.',
+    };
   }
 }
 
@@ -121,6 +135,10 @@ export async function saveUserProfile(
   avatarUri: string | null,
   aboutMe: string,
 ): Promise<ProfileUpdateResult> {
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return { ok: false, error: 'Neveljaven uporabniški račun.' };
+  }
+
   const trimmedAboutMe = typeof aboutMe === 'string' ? aboutMe.trim() : '';
   if (trimmedAboutMe.length > 400) {
     return { ok: false, error: 'Opis "About me" je lahko dolg največ 400 znakov.' };
@@ -132,9 +150,11 @@ export async function saveUserProfile(
       return { ok: false, error: 'Uporabniškega računa ni bilo mogoče najti.' };
     }
     return { ok: true, user: toSessionUser(updated) };
-  } catch (error: unknown) {
-    const detail = error instanceof Error ? error.message : 'Neznana napaka';
-    return { ok: false, error: `Shranjevanje profila ni uspelo: ${detail}` };
+  } catch {
+    return {
+      ok: false,
+      error: 'Shranjevanje ali šifriranje profila ni uspelo.',
+    };
   }
 }
 
@@ -143,6 +163,9 @@ export async function changeOwnPassword(
   currentPassword: string,
   newPassword: string,
 ): Promise<ActionResult> {
+  if (!user || !Number.isInteger(user.id) || user.id <= 0 || !user.username) {
+    return { ok: false, error: 'Ni aktivne prijave.' };
+  }
   if (typeof currentPassword !== 'string' || currentPassword.length === 0) {
     return { ok: false, error: 'Vnesite trenutno geslo.' };
   }
@@ -150,21 +173,30 @@ export async function changeOwnPassword(
     return { ok: false, error: 'Novo geslo mora imeti vsaj 4 znake.' };
   }
 
+  let dbUser: User | null;
   try {
-    const dbUser = await findUserByUsername(user.username);
-    if (!dbUser) {
-      return { ok: false, error: 'Uporabnik ne obstaja.' };
-    }
+    dbUser = await findUserByUsername(user.username);
+  } catch {
+    return {
+      ok: false,
+      error: 'Šifriranega zapisa uporabnika ni bilo mogoče dešifrirati.',
+    };
+  }
 
-    const validCurrent = await verifyPassword(
-      currentPassword,
-      dbUser.passwordSalt,
-      dbUser.passwordHash,
-    );
-    if (!validCurrent) {
-      return { ok: false, error: 'Trenutno geslo ni pravilno.' };
-    }
+  if (!dbUser) {
+    return { ok: false, error: 'Uporabnik ne obstaja.' };
+  }
 
+  const validCurrent = await verifyPassword(
+    currentPassword,
+    dbUser.passwordSalt,
+    dbUser.passwordHash,
+  );
+  if (!validCurrent) {
+    return { ok: false, error: 'Trenutno geslo ni pravilno.' };
+  }
+
+  try {
     const credential = await createPasswordCredential(newPassword);
     const updated = await updateUserPassword(
       dbUser.id,
@@ -175,9 +207,11 @@ export async function changeOwnPassword(
       return { ok: false, error: 'Gesla ni bilo mogoče posodobiti.' };
     }
     return { ok: true };
-  } catch (error: unknown) {
-    const detail = error instanceof Error ? error.message : 'Neznana napaka';
-    return { ok: false, error: `Menjava gesla ni uspela: ${detail}` };
+  } catch {
+    return {
+      ok: false,
+      error: 'Posodobitev ali šifriranje novega gesla ni uspelo.',
+    };
   }
 }
 
@@ -185,6 +219,10 @@ export async function deleteUserAccount(
   userId: number,
   confirmationText: string,
 ): Promise<ActionResult> {
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return { ok: false, error: 'Neveljaven uporabniški račun.' };
+  }
+
   const normalized =
     typeof confirmationText === 'string'
       ? confirmationText.trim().toLowerCase()
@@ -200,8 +238,7 @@ export async function deleteUserAccount(
       return { ok: false, error: 'Uporabniškega računa ni bilo mogoče najti.' };
     }
     return { ok: true };
-  } catch (error: unknown) {
-    const detail = error instanceof Error ? error.message : 'Neznana napaka';
-    return { ok: false, error: `Brisanje računa ni uspelo: ${detail}` };
+  } catch {
+    return { ok: false, error: 'Brisanje računa ni uspelo.' };
   }
 }

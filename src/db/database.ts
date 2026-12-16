@@ -1,4 +1,9 @@
+import * as Crypto from 'expo-crypto';
 import * as SQLite from 'expo-sqlite';
+import {
+  decryptSensitiveJson,
+  encryptSensitiveJson,
+} from '../services/passwordCrypto';
 import type {
   ActivityType,
   CacheProvider,
@@ -15,14 +20,20 @@ const DATABASE_NAME = 'skriti_koticki.db';
 
 let dbInstance: SQLite.SQLiteDatabase | null = null;
 
-interface UserRow {
+interface EncryptedUserRow {
   id: number;
-  username: string;
-  password_hash: string;
-  password_salt: string;
-  avatar_uri: string | null;
-  about_me: string | null;
+  username_lookup: string;
+  encrypted_payload: string;
   created_at: string;
+}
+
+interface SerializedUserPayload {
+  username: string;
+  passwordHash: string;
+  passwordSalt: string;
+  avatarUri: string | null;
+  aboutMe: string;
+  createdAt: string;
 }
 
 interface TrailWithVotesRow {
@@ -62,9 +73,10 @@ interface CacheRow {
 const DEFAULT_TRAIL_IMAGE_URI =
   'https://upload.wikimedia.org/wikipedia/commons/thumb/4/4e/Velenje_lake.jpg/640px-Velenje_lake.jpg';
 
-const INITIAL_TRAILS: ReadonlyArray<
-  Omit<Trail, 'id' | 'upvotesCount' | 'downvotesCount' | 'userVote'>
-> = [
+const INITIAL_TRAILS: readonly Omit<
+  Trail,
+  'id' | 'upvotesCount' | 'downvotesCount' | 'userVote'
+>[] = [
   {
     title: 'Šaleški grad in Velenjsko jezero',
     description:
@@ -108,6 +120,14 @@ const INITIAL_TRAILS: ReadonlyArray<
   },
 ];
 
+async function computeUsernameLookup(username: string): Promise<string> {
+  const normalized = username.trim().toLowerCase();
+  return Crypto.digestStringAsync(
+    Crypto.CryptoDigestAlgorithm.SHA256,
+    `skriti_koticki_lookup_v1:${normalized}`,
+  );
+}
+
 function normalizeVoteValue(raw: number | null | undefined): VoteValue | null {
   if (raw === 1) {
     return 1;
@@ -118,15 +138,27 @@ function normalizeVoteValue(raw: number | null | undefined): VoteValue | null {
   return null;
 }
 
-function mapUserRow(row: UserRow): User {
+async function decodeEncryptedUserRow(row: EncryptedUserRow): Promise<User> {
+  const plainJson = await decryptSensitiveJson(row.encrypted_payload);
+  const payload = JSON.parse(plainJson) as Partial<SerializedUserPayload>;
+
+  if (
+    typeof payload.username !== 'string' ||
+    typeof payload.passwordHash !== 'string' ||
+    typeof payload.passwordSalt !== 'string'
+  ) {
+    throw new Error('Poškodovan šifriran zapis uporabnika.');
+  }
+
   return {
     id: row.id,
-    username: row.username,
-    passwordHash: row.password_hash,
-    passwordSalt: row.password_salt,
-    avatarUri: row.avatar_uri ?? null,
-    aboutMe: row.about_me ?? '',
-    createdAt: row.created_at,
+    username: payload.username,
+    passwordHash: payload.passwordHash,
+    passwordSalt: payload.passwordSalt,
+    avatarUri: typeof payload.avatarUri === 'string' ? payload.avatarUri : null,
+    aboutMe: typeof payload.aboutMe === 'string' ? payload.aboutMe : '',
+    createdAt:
+      typeof payload.createdAt === 'string' ? payload.createdAt : row.created_at,
   };
 }
 
@@ -213,18 +245,6 @@ function seedInitialTrails(db: SQLite.SQLiteDatabase): void {
   }
 }
 
-function ensureUsersProfileColumns(db: SQLite.SQLiteDatabase): void {
-  const columns = db.getAllSync<{ name: string }>('PRAGMA table_info(users);');
-  const columnNames = new Set(columns.map((col) => col.name));
-
-  if (!columnNames.has('avatar_uri')) {
-    db.execSync('ALTER TABLE users ADD COLUMN avatar_uri TEXT;');
-  }
-  if (!columnNames.has('about_me')) {
-    db.execSync("ALTER TABLE users ADD COLUMN about_me TEXT NOT NULL DEFAULT '';");
-  }
-}
-
 function ensureTrailsAuthorColumn(db: SQLite.SQLiteDatabase): void {
   const columns = db.getAllSync<{ name: string }>('PRAGMA table_info(trails);');
   const columnNames = new Set(columns.map((col) => col.name));
@@ -236,16 +256,80 @@ function ensureTrailsAuthorColumn(db: SQLite.SQLiteDatabase): void {
   }
 }
 
+function ensureUsersEncryptionSchema(db: SQLite.SQLiteDatabase): void {
+  const columns = db.getAllSync<{ name: string }>('PRAGMA table_info(users);');
+  const columnNames = new Set(columns.map((col) => col.name));
+
+  const hasLookup = columnNames.has('username_lookup');
+  const hasEncryptedPayload = columnNames.has('encrypted_payload');
+
+  if (!hasLookup || !hasEncryptedPayload) {
+    db.execSync('PRAGMA foreign_keys = OFF;');
+    db.execSync('BEGIN;');
+    try {
+      db.execSync('DROP TABLE IF EXISTS favorites;');
+      db.execSync('DROP TABLE IF EXISTS trail_votes;');
+      db.execSync('DROP TABLE IF EXISTS trail_comments;');
+      db.execSync('DROP TABLE IF EXISTS users;');
+
+      db.execSync(`
+        CREATE TABLE users (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          username_lookup TEXT NOT NULL UNIQUE,
+          encrypted_payload TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE favorites (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          trail_id INTEGER NOT NULL,
+          UNIQUE (user_id, trail_id),
+          FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+          FOREIGN KEY (trail_id) REFERENCES trails (id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE trail_votes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id INTEGER NOT NULL,
+          trail_id INTEGER NOT NULL,
+          vote_value INTEGER NOT NULL CHECK (vote_value IN (-1, 1)),
+          UNIQUE (user_id, trail_id),
+          FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE,
+          FOREIGN KEY (trail_id) REFERENCES trails (id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE trail_comments (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          trail_id INTEGER NOT NULL,
+          user_id INTEGER NOT NULL,
+          body TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (trail_id) REFERENCES trails (id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+        );
+      `);
+      db.execSync('COMMIT;');
+    } catch (error) {
+      try {
+        db.execSync('ROLLBACK;');
+      } catch {
+        // Ignoriraj napako ROLLBACK, če transakcija ni bila odprta
+      }
+      throw error;
+    } finally {
+      db.execSync('PRAGMA foreign_keys = ON;');
+    }
+  }
+}
+
 function createSchema(db: SQLite.SQLiteDatabase): void {
   db.execSync('PRAGMA foreign_keys = ON;');
   db.execSync(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT NOT NULL UNIQUE,
-      password_hash TEXT NOT NULL,
-      password_salt TEXT NOT NULL,
-      avatar_uri TEXT,
-      about_me TEXT NOT NULL DEFAULT '',
+      username_lookup TEXT NOT NULL UNIQUE,
+      encrypted_payload TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
 
@@ -303,7 +387,7 @@ function createSchema(db: SQLite.SQLiteDatabase): void {
     );
   `);
 
-  ensureUsersProfileColumns(db);
+  ensureUsersEncryptionSchema(db);
   ensureTrailsAuthorColumn(db);
   seedInitialTrails(db);
 }
@@ -326,21 +410,6 @@ export async function deleteUserById(userId: number): Promise<boolean> {
   return Number(result.changes ?? 0) > 0;
 }
 
-export async function updateUserPassword(
-  userId: number,
-  passwordHash: string,
-  passwordSalt: string,
-): Promise<boolean> {
-  const db = await getDatabase();
-  const result = db.runSync(
-    'UPDATE users SET password_hash = ?, password_salt = ? WHERE id = ?;',
-    passwordHash,
-    passwordSalt,
-    userId,
-  );
-  return Number(result.changes ?? 0) > 0;
-}
-
 export async function insertUser(
   username: string,
   passwordHash: string,
@@ -348,14 +417,28 @@ export async function insertUser(
 ): Promise<User> {
   const db = await getDatabase();
   const normalizedUsername = username.trim();
-  const createdAt = new Date().toISOString();
+  if (normalizedUsername.length === 0) {
+    throw new Error('Uporabniško ime ne sme biti prazno.');
+  }
 
-  const result = db.runSync(
-    `INSERT INTO users (username, password_hash, password_salt, avatar_uri, about_me, created_at)
-     VALUES (?, ?, ?, NULL, '', ?);`,
-    normalizedUsername,
+  const createdAt = new Date().toISOString();
+  const lookup = await computeUsernameLookup(normalizedUsername);
+
+  const payload: SerializedUserPayload = {
+    username: normalizedUsername,
     passwordHash,
     passwordSalt,
+    avatarUri: null,
+    aboutMe: '',
+    createdAt,
+  };
+  const encryptedPayload = await encryptSensitiveJson(JSON.stringify(payload));
+
+  const result = db.runSync(
+    `INSERT INTO users (username_lookup, encrypted_payload, created_at)
+     VALUES (?, ?, ?);`,
+    lookup,
+    encryptedPayload,
     createdAt,
   );
 
@@ -371,14 +454,60 @@ export async function insertUser(
 }
 
 export async function findUserByUsername(username: string): Promise<User | null> {
+  const clean = typeof username === 'string' ? username.trim() : '';
+  if (clean.length === 0) {
+    return null;
+  }
+
   const db = await getDatabase();
-  const row = db.getFirstSync<UserRow>(
-    `SELECT id, username, password_hash, password_salt, avatar_uri, about_me, created_at
+  const lookup = await computeUsernameLookup(clean);
+  const row = db.getFirstSync<EncryptedUserRow>(
+    `SELECT id, username_lookup, encrypted_payload, created_at
      FROM users
-     WHERE username = ?;`,
-    username.trim(),
+     WHERE username_lookup = ?;`,
+    lookup,
   );
-  return row ? mapUserRow(row) : null;
+
+  if (!row) {
+    return null;
+  }
+
+  return decodeEncryptedUserRow(row);
+}
+
+export async function updateUserPassword(
+  userId: number,
+  passwordHash: string,
+  passwordSalt: string,
+): Promise<boolean> {
+  const db = await getDatabase();
+  const row = db.getFirstSync<EncryptedUserRow>(
+    `SELECT id, username_lookup, encrypted_payload, created_at
+     FROM users
+     WHERE id = ?;`,
+    userId,
+  );
+  if (!row) {
+    return false;
+  }
+
+  const current = await decodeEncryptedUserRow(row);
+  const nextPayload: SerializedUserPayload = {
+    username: current.username,
+    passwordHash,
+    passwordSalt,
+    avatarUri: current.avatarUri ?? null,
+    aboutMe: current.aboutMe ?? '',
+    createdAt: current.createdAt,
+  };
+  const encryptedPayload = await encryptSensitiveJson(JSON.stringify(nextPayload));
+
+  const result = db.runSync(
+    'UPDATE users SET encrypted_payload = ? WHERE id = ?;',
+    encryptedPayload,
+    userId,
+  );
+  return Number(result.changes ?? 0) > 0;
 }
 
 export async function updateUserProfile(
@@ -387,23 +516,42 @@ export async function updateUserProfile(
   aboutMe: string,
 ): Promise<User | null> {
   const db = await getDatabase();
+  const row = db.getFirstSync<EncryptedUserRow>(
+    `SELECT id, username_lookup, encrypted_payload, created_at
+     FROM users
+     WHERE id = ?;`,
+    userId,
+  );
+  if (!row) {
+    return null;
+  }
+
+  const current = await decodeEncryptedUserRow(row);
   const cleanAboutMe = aboutMe.trim();
+  const nextPayload: SerializedUserPayload = {
+    username: current.username,
+    passwordHash: current.passwordHash,
+    passwordSalt: current.passwordSalt,
+    avatarUri,
+    aboutMe: cleanAboutMe,
+    createdAt: current.createdAt,
+  };
+  const encryptedPayload = await encryptSensitiveJson(JSON.stringify(nextPayload));
 
   db.runSync(
-    'UPDATE users SET avatar_uri = ?, about_me = ? WHERE id = ?;',
-    avatarUri,
-    cleanAboutMe,
+    'UPDATE users SET encrypted_payload = ? WHERE id = ?;',
+    encryptedPayload,
     userId,
   );
 
-  const row = db.getFirstSync<UserRow>(
-    `SELECT id, username, password_hash, password_salt, avatar_uri, about_me, created_at
+  const updatedRow = db.getFirstSync<EncryptedUserRow>(
+    `SELECT id, username_lookup, encrypted_payload, created_at
      FROM users
      WHERE id = ?;`,
     userId,
   );
 
-  return row ? mapUserRow(row) : null;
+  return updatedRow ? decodeEncryptedUserRow(updatedRow) : null;
 }
 
 export async function getAllTrailsWithVotes(
@@ -550,16 +698,36 @@ export async function getTrailComments(trailId: number): Promise<TrailComment[]>
       c.id,
       c.trail_id,
       c.user_id,
-      u.username,
       c.body,
       c.created_at
      FROM trail_comments c
-     INNER JOIN users u ON u.id = c.user_id
      WHERE c.trail_id = ?
      ORDER BY c.id DESC;`,
     trailId,
   );
-  return rows.map(mapCommentRow);
+
+  const enriched: TrailComment[] = [];
+  for (const row of rows) {
+    const userRow = db.getFirstSync<EncryptedUserRow>(
+      `SELECT id, username_lookup, encrypted_payload, created_at
+       FROM users
+       WHERE id = ?;`,
+      row.user_id,
+    );
+    let resolvedUsername = 'uporabnik';
+    if (userRow) {
+      const decoded = await decodeEncryptedUserRow(userRow);
+      resolvedUsername = decoded.username;
+    }
+    enriched.push(
+      mapCommentRow({
+        ...row,
+        username: resolvedUsername,
+      }),
+    );
+  }
+
+  return enriched;
 }
 
 export async function addTrailComment(
